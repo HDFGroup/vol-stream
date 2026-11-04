@@ -25,10 +25,11 @@ declare what they want, and the writer marshals only that. ADIOS2 pushes whole
 steps and lets readers discard what they did not need. Doing better requires
 owning the wire protocol, which is why this is not built on ADIOS2's SST.
 
-Two documents carry the reasoning:
+These documents carry the reasoning:
 
 | | |
 |---|---|
+| [`docs/RFC-VOLSTREAM-2026-001.pdf`](docs/RFC-VOLSTREAM-2026-001.pdf) | The design RFC (working draft): the connector's contract with HDF5, failure semantics, measured comparisons, and the photon-science case study |
 | [`docs/design-plan.md`](docs/design-plan.md) | Why the VOL and not a VFD, where ADIOS2 is beatable, what to borrow |
 | [`docs/dev-plan.md`](docs/dev-plan.md) | The milestones, resolved design decisions, CI matrix |
 | [`docs/user-guide.md`](docs/user-guide.md) | What is implemented, how to build and use it, known limitations |
