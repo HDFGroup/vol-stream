@@ -1,0 +1,29 @@
+test/t_step_boundary_par.c
+  s_efa34f8fe4b5d8::t_1d25f1fd521eb7 1-174
+test/t_step_boundary.c
+  s_efa34f8fe4b5d8::t_990f71929c5fa7 1-278
+docs/user-guide.md
+  s_efa34f8fe4b5d8::t_36d32b4afa58f6 126-152,638-646,851,868,1766-1768,1812-1815
+src/H5VLstream.c
+  s_efa34f8fe4b5d8::t_262722ff6e8712 372-376,571-577,1505-1508,9743-9744,9824,9849-9852,9944-9947,12798-12809,12889-12900,13037-13056,13544-13550,13599-13604,14327-14444,14465-14474,15968
+src/H5VLstream.h
+  s_efa34f8fe4b5d8::t_99456b90eb7f2e 217-235,247-249,1032-1033
+test/CMakeLists.txt
+  s_efa34f8fe4b5d8::t_d755d3656d5b9b 4-5,27-29,356-364
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aca5fb42d1c45eb56b1100b4b0988026e27c6f35",
+  "prompts": {},
+  "sessions": {
+    "s_efa34f8fe4b5d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "12cb40e6-0e8d-4a9b-8fa2-5196a70e0a91",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "M. Scot Breitenfeld <brtnfld@hdfgroup.org>"
+    }
+  }
+}
