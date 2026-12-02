@@ -104,10 +104,16 @@ export UCX_TLS=tcp,self,sm
 export VOL_STREAM_DEBUG_PMI_ENV=1
 
 echo "mpirun: $MPIRUN"
-"$MPIRUN" --version 2>&1 | head -3
+# Capture once, then match. Piping --version straight into "grep -q" (or
+# "head") under pipefail is a race: grep exits at its first match, mpiexec
+# can take SIGPIPE while still printing, and pipefail turns that into a
+# failed test -- so MPICH was sometimes misdetected as Open MPI and handed
+# --oversubscribe, which it rejects.
+MPI_VERSION_TEXT=$("$MPIRUN" --version 2>&1)
+printf '%s\n' "$MPI_VERSION_TEXT" | sed -n 1,3p
 echo
 
-if "$MPIRUN" --version 2>&1 | grep -qi "HYDRA build details"; then
+if [[ "$MPI_VERSION_TEXT" == *"HYDRA build details"* ]]; then
     MPI_EXTRA_ARGS=(-verbose -localhost localhost)
     echo "detected MPICH hydra -- using: ${MPI_EXTRA_ARGS[*]}"
 else
