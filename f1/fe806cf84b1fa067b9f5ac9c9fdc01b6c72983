@@ -1,0 +1,19 @@
+test/run_parallel_test.sh
+  s_efa34f8fe4b5d8::t_60c51a053b8713 107-113,116
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f1fe806cf84b1fa067b9f5ac9c9fdc01b6c72983",
+  "prompts": {},
+  "sessions": {
+    "s_efa34f8fe4b5d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "12cb40e6-0e8d-4a9b-8fa2-5196a70e0a91",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "M. Scot Breitenfeld <brtnfld@hdfgroup.org>"
+    }
+  }
+}
