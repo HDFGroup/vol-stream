@@ -369,6 +369,11 @@ struct H5VL_stream_file_state_t {
     unsigned                     cfg_concentration;  /* 0/1: off */
     int64_t                      cfg_bulk_threshold; /* -1: default */
     int                          cfg_overlay;        /* 1: build the /stream overlay */
+    int                          cfg_step_boundary;  /* H5VL_STREAM_STEP_BOUNDARY_*; see
+                                                      * H5VL__stream_step_boundary() */
+    int                          in_auto_step_op;    /* 1 while the connector itself opens or
+                                                      * commits a step, so the guard against the
+                                                      * explicit calls lets it through */
     struct H5VL_stream_overlay_t *overlay;           /* datasets the overlay covers, or gave up on */
     size_t                       n_overlay, cap_overlay;
     int                          warned_overlay_retention;
@@ -563,6 +568,13 @@ static char *H5VL__stream_abs_path(const char *base, const char *name);
 static void  H5VL__stream_note_group_attr(const struct H5VL_stream_t *o, const H5VL_loc_params_t *loc_params,
                                           const char *name);
 static void  H5VL__stream_fold_group_attrs(H5VL_stream_file_state_t *fs);
+static const char *H5VL__stream_step_boundary_name(int boundary);
+static int         H5VL__stream_step_boundary_parse(const char *s);
+static int         H5VL__stream_step_boundary(const H5VL_stream_file_state_t *fs);
+static herr_t      H5VL__stream_auto_begin(struct H5VL_stream_t *file);
+static herr_t      H5VL__stream_auto_end(struct H5VL_stream_t *file);
+static herr_t H5VL__stream_file_optional_impl(void *file, H5VL_optional_args_t *args, hid_t dxpl_id,
+                                              void **req);
 static void  H5VL__stream_fold_links(H5VL_stream_file_state_t *fs);
 static size_t H5VL__stream_vds_escape(char *out, size_t out_len, const char *path);
 static void  *H5VL__stream_replay_alias_dataset(struct H5VL_stream_t *file_obj, const char *parent_path,
@@ -1490,6 +1502,10 @@ H5VL__stream_apply_config(H5VL_stream_file_state_t *fs, const H5VL_stream_config
     fs->cfg_concentration  = c->concentration;
     fs->cfg_bulk_threshold = c->bulk_threshold < 0 ? -1 : c->bulk_threshold;
     fs->cfg_overlay        = c->overlay == 1;
+    fs->cfg_step_boundary  = (c->step_boundary == H5VL_STREAM_STEP_BOUNDARY_CLOSE ||
+                             c->step_boundary == H5VL_STREAM_STEP_BOUNDARY_FLUSH)
+                                 ? c->step_boundary
+                                 : H5VL_STREAM_STEP_BOUNDARY_EXPLICIT;
 } /* end H5VL__stream_apply_config() */
 
 static void
@@ -9724,6 +9740,8 @@ H5VL_stream_info_cmp(int *cmp_value, const void *_info1, const void *_info2)
             *cmp_value = a->bulk_threshold < b->bulk_threshold ? -1 : 1;
         else if (a->overlay != b->overlay)
             *cmp_value = a->overlay < b->overlay ? -1 : 1;
+        else if (a->step_boundary != b->step_boundary)
+            *cmp_value = a->step_boundary < b->step_boundary ? -1 : 1;
     }
 
     return 0;
@@ -9803,7 +9821,7 @@ H5VL_stream_info_to_str(const void *_info, char **str)
      * per-file settings as ;key=value pairs (the keys str_to_info reads). */
     {
         const H5VL_stream_config_t *c = &info->config;
-        size_t strSize = 32 + under_vol_str_len + 192 + (c->na ? strlen(c->na) : 0) +
+        size_t strSize = 32 + under_vol_str_len + 256 + (c->na ? strlen(c->na) : 0) +
                          (c->spill_dir ? strlen(c->spill_dir) : 0);
         size_t len;
 
@@ -9828,7 +9846,10 @@ H5VL_stream_info_to_str(const void *_info, char **str)
                 len += (size_t)snprintf(*str + len, strSize - len, ";bulk_threshold=%lld",
                                         (long long)c->bulk_threshold);
             if (c->overlay >= 0)
-                snprintf(*str + len, strSize - len, ";overlay=%d", c->overlay);
+                len += (size_t)snprintf(*str + len, strSize - len, ";overlay=%d", c->overlay);
+            if (c->step_boundary >= 0)
+                snprintf(*str + len, strSize - len, ";step_boundary=%s",
+                         H5VL__stream_step_boundary_name(c->step_boundary));
         }
     }
     H5free_memory(under_vol_string);
@@ -9920,6 +9941,10 @@ H5VL_stream_str_to_info(const char *str, void **_info)
                 info->config.bulk_threshold = (int64_t)strtoll(eq, NULL, 10);
             else if (!strcmp(tok, "overlay"))
                 info->config.overlay = atoi(eq);
+            else if (!strcmp(tok, "step_boundary")) {
+                if ((info->config.step_boundary = H5VL__stream_step_boundary_parse(eq)) < 0)
+                    bad = 1;
+            }
             else
                 bad = 1;
         }
@@ -12770,6 +12795,18 @@ H5VL_stream_file_create(const char *name, unsigned flags, hid_t fcpl_id, hid_t f
 #endif
         }
 
+        /* An automatic step boundary opens the first step now, so every
+         * write from here on is captured. Failing here fails the create or
+         * open: the alternative would be writes that silently go unstreamed. */
+        if (file && H5VL__stream_step_boundary(file->file_state) != H5VL_STREAM_STEP_BOUNDARY_EXPLICIT &&
+            H5VL__stream_auto_begin(file) < 0) {
+            H5VL_STREAM_ERR(H5VL_stream_err_step_g, "could not open the first automatic step on this file");
+            H5VLfile_close(under, info->under_vol_id, dxpl_id, NULL);
+            file->file_state->file_under_closed = 1;
+            H5VL_stream_free_obj(file);
+            file = NULL;
+        }
+
         /* Check for async request */
         if (req && *req)
             *req = H5VL_stream_new_obj(*req, info->under_vol_id);
@@ -12847,6 +12884,18 @@ H5VL__stream_file_open_impl(const char *name, unsigned flags, hid_t fapl_id, hid
             else
                 H5VL__stream_transport_start_writer(file->file_state, name);
 #endif
+        }
+
+        /* An automatic step boundary opens the first step now, so every
+         * write from here on is captured. Failing here fails the create or
+         * open: the alternative would be writes that silently go unstreamed. */
+        if (file && H5VL__stream_step_boundary(file->file_state) != H5VL_STREAM_STEP_BOUNDARY_EXPLICIT &&
+            H5VL__stream_auto_begin(file) < 0) {
+            H5VL_STREAM_ERR(H5VL_stream_err_step_g, "could not open the first automatic step on this file");
+            H5VLfile_close(under, info->under_vol_id, dxpl_id, NULL);
+            file->file_state->file_under_closed = 1;
+            H5VL_stream_free_obj(file);
+            file = NULL;
         }
 
         /* Check for async request */
@@ -12985,6 +13034,26 @@ H5VL_stream_file_specific(void *file, H5VL_file_specific_args_t *args, hid_t dxp
         /* Set object pointer for operation */
         new_o = NULL;
     } /* end else-if */
+    else if (args->op_type == H5VL_FILE_FLUSH && args->args.flush.obj_type == H5I_FILE && o->file_state &&
+             o->file_state->step_state == H5F_STEP_IN_STEP &&
+             H5VL__stream_step_boundary(o->file_state) == H5VL_STREAM_STEP_BOUNDARY_FLUSH) {
+        /* step_boundary=flush: this flush is a step boundary. Commit the
+         * step, forward the flush over a file that now holds it, and open
+         * the next step. The next one opens even when the commit failed --
+         * the failed step is discarded either way, and without a step open
+         * the writes after it would go to the file unstreamed. A flush
+         * called on an object rather than the file takes the deferral
+         * below instead, since a commit needs the file's own wrapper. */
+        herr_t end_ret, flush_ret, begin_ret;
+
+        end_ret   = H5VL__stream_auto_end(o);
+        flush_ret = H5VLfile_specific(o->under_object, o->under_vol_id, args, dxpl_id, req);
+        if (req && *req)
+            *req = H5VL_stream_new_obj(*req, o->under_vol_id);
+        begin_ret = H5VL__stream_auto_begin(o);
+
+        return (end_ret < 0 || flush_ret < 0 || begin_ret < 0) ? -1 : 0;
+    }
     else if (args->op_type == H5VL_FILE_FLUSH && o->file_state && !o->file_state->is_reader &&
              o->file_state->step_state != H5F_STEP_NOT_IN_STEP) {
         /* Inside an open step the flush is deferred to the step's commit,
@@ -13472,6 +13541,13 @@ H5VL__stream_file_optional_impl(void *file, H5VL_optional_args_t *args, hid_t dx
             return adv_ret;
         }
 
+        if (H5VL__stream_step_boundary(o->file_state) != H5VL_STREAM_STEP_BOUNDARY_EXPLICIT &&
+            !o->file_state->in_auto_step_op)
+            H5VL_STREAM_GOTO_ERR(H5VL_stream_err_step_g,
+                                 "this file's steps are automatic (step_boundary is close or flush) -- the "
+                                 "connector opens them itself, so H5Fbegin_step() is not used with it",
+                                 -1);
+
 #ifdef H5_HAVE_PARALLEL
         /* M6: a writer's step boundaries are collective (opt_query() already
          * declares this via H5VL_OPT_QUERY_COLLECTIVE) -- synchronize here so
@@ -13520,6 +13596,12 @@ H5VL__stream_file_optional_impl(void *file, H5VL_optional_args_t *args, hid_t dx
         herr_t   replay_ret;
         uint64_t committed_step, committed_wall_time_ns, committed_bytes;
 
+        if (o->file_state && H5VL__stream_step_boundary(o->file_state) != H5VL_STREAM_STEP_BOUNDARY_EXPLICIT &&
+            !o->file_state->in_auto_step_op)
+            H5VL_STREAM_GOTO_ERR(H5VL_stream_err_step_g,
+                                 "this file's steps are automatic (step_boundary is close or flush) -- they "
+                                 "commit at H5Fclose() or H5Fflush(), so H5Fend_step() is not used with it",
+                                 -1);
         if (!o->file_state || o->file_state->step_state != H5F_STEP_IN_STEP)
             H5VL_STREAM_GOTO_ERR(H5VL_stream_err_step_g,
                                  "no step is open on this file -- H5Fend_step() must be preceded by a "
@@ -14243,6 +14325,124 @@ H5VL_stream_file_optional(void *file, H5VL_optional_args_t *args, hid_t dxpl_id,
 } /* end H5VL_stream_file_optional() */
 
 /*-------------------------------------------------------------------------
+ * Automatic step boundaries (H5VL_stream_config_t.step_boundary).
+ *
+ * EXPLICIT leaves steps to the application. CLOSE and FLUSH let an
+ * application that never calls the step API stream as it is, the way
+ * LowFive serves at a file close by default: a step opens when a
+ * writer creates or opens the file, so every write from then on is
+ * captured, and it commits at H5Fclose() -- and, for FLUSH, at each
+ * H5Fflush() on the file, after which the next one opens.
+ *
+ * Both paths reuse the begin_step/end_step operations rather than a copy of
+ * them, so an automatic step is exactly an explicit one: the same barriers in
+ * parallel, the same replay, the same announcement to subscribers.
+ *-------------------------------------------------------------------------
+ */
+static const char *
+H5VL__stream_step_boundary_name(int boundary)
+{
+    switch (boundary) {
+        case H5VL_STREAM_STEP_BOUNDARY_CLOSE:
+            return "close";
+        case H5VL_STREAM_STEP_BOUNDARY_FLUSH:
+            return "flush";
+        default:
+            return "explicit";
+    }
+} /* end H5VL__stream_step_boundary_name() */
+
+/* "explicit", "close", "flush" or the number; -1 for anything else. */
+static int
+H5VL__stream_step_boundary_parse(const char *s)
+{
+    if (!s)
+        return -1;
+    if (!strcmp(s, "explicit") || !strcmp(s, "0"))
+        return H5VL_STREAM_STEP_BOUNDARY_EXPLICIT;
+    if (!strcmp(s, "close") || !strcmp(s, "1"))
+        return H5VL_STREAM_STEP_BOUNDARY_CLOSE;
+    if (!strcmp(s, "flush") || !strcmp(s, "2"))
+        return H5VL_STREAM_STEP_BOUNDARY_FLUSH;
+    return -1;
+} /* end H5VL__stream_step_boundary_parse() */
+
+/* The file's mode: VOL_STREAM_STEP_BOUNDARY when set to a value this parses,
+ * the FAPL's otherwise. Readers have no step boundaries to place. */
+static int
+H5VL__stream_step_boundary(const H5VL_stream_file_state_t *fs)
+{
+    const char *s;
+    int         b;
+
+    if (!fs || fs->is_reader)
+        return H5VL_STREAM_STEP_BOUNDARY_EXPLICIT;
+    if ((s = getenv("VOL_STREAM_STEP_BOUNDARY")) != NULL && (b = H5VL__stream_step_boundary_parse(s)) >= 0)
+        return b;
+    return fs->cfg_step_boundary;
+} /* end H5VL__stream_step_boundary() */
+
+/* Open the step a writer's next writes belong to. */
+static herr_t
+H5VL__stream_auto_begin(H5VL_stream_t *file)
+{
+    H5VL_stream_args_begin_step_t sargs;
+    H5VL_optional_args_t          args;
+    herr_t                        ret;
+
+    memset(&sargs, 0, sizeof(sargs));
+    args.op_type = H5VL_stream_op_begin_step;
+    args.args    = &sargs;
+
+    file->file_state->in_auto_step_op = 1;
+    ret = H5VL__stream_file_optional_impl(file, &args, H5P_DATASET_XFER_DEFAULT, NULL);
+    file->file_state->in_auto_step_op = 0;
+
+    return ret;
+} /* end H5VL__stream_auto_begin() */
+
+/* Commit the open step, or drop it if nothing was written in it, so that an
+ * H5Fflush() with nothing new, or the close after the last flush, does not
+ * publish an empty step. Emptiness is agreed across ranks: end_step() is
+ * collective, so either every rank commits or none does. A failed commit has
+ * already discarded the step (see end_step()) and returns -1. */
+static herr_t
+H5VL__stream_auto_end(H5VL_stream_t *file)
+{
+    H5VL_stream_file_state_t *fs = file->file_state;
+    H5VL_optional_args_t      args;
+    int                       any;
+    herr_t                    ret;
+
+    any = fs->n_pending > 0 || fs->n_group_attrs > 0 || fs->current_completion != NULL;
+#ifdef H5_HAVE_PARALLEL
+    if (fs->has_comm) {
+        int all = 0;
+
+        MPI_Allreduce(&any, &all, 1, MPI_INT, MPI_MAX, fs->comm);
+        any = all;
+    }
+#endif
+    if (!any) {
+        H5VL__stream_pending_discard_all(fs);
+        free(fs->logical_ids);
+        fs->logical_ids = NULL;
+        fs->n_logical   = 0;
+        fs->step_state  = H5F_STEP_NOT_IN_STEP;
+        return 0;
+    }
+
+    args.op_type = H5VL_stream_op_end_step;
+    args.args    = NULL;
+
+    fs->in_auto_step_op = 1;
+    ret = H5VL__stream_file_optional_impl(file, &args, H5P_DATASET_XFER_DEFAULT, NULL);
+    fs->in_auto_step_op = 0;
+
+    return ret;
+} /* end H5VL__stream_auto_end() */
+
+/*-------------------------------------------------------------------------
  * Function:    H5VL_stream_file_close
  *
  * Purpose:     Closes a file.
@@ -14261,6 +14461,16 @@ H5VL_stream_file_close(void *file, hid_t dxpl_id, void **req)
 #ifdef ENABLE_STREAM_LOGGING
     printf("------- VOL-STREAM FILE Close\n");
 #endif
+
+    /* step_boundary=close or flush: the close is the step boundary, so the
+     * open step commits here instead of being discarded below. A failed
+     * commit fails the close and leaves the file open, as file_close's
+     * contract says; the step is already discarded, so closing again
+     * succeeds. */
+    if (o->file_state && o->file_state->step_state == H5F_STEP_IN_STEP &&
+        H5VL__stream_step_boundary(o->file_state) != H5VL_STREAM_STEP_BOUNDARY_EXPLICIT &&
+        H5VL__stream_auto_end(o) < 0)
+        return -1;
 
     /* M2: a step left open across a file close was never durably committed
      * -- discard it rather than leak it or replay a step nobody ended. M3:
@@ -15755,6 +15965,7 @@ H5VL_stream_config_init(H5VL_stream_config_t *config)
     config->stage_payload  = -1;
     config->bulk_threshold = -1;
     config->overlay        = -1;
+    config->step_boundary  = -1;
 } /* end H5VL_stream_config_init() */
 
 herr_t

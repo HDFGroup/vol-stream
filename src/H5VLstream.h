@@ -214,7 +214,25 @@
  *
  * Start from H5VL_stream_config_init(), which fills in the version and the
  * "not set" value of every field, then change only what you need. */
-#define H5VL_STREAM_CONFIG_VERSION 1
+#define H5VL_STREAM_CONFIG_VERSION 2
+
+/* Where a writer's steps begin and end (H5VL_stream_config_t.step_boundary).
+ *
+ * EXPLICIT is the default: the application brackets its writes with
+ * H5Fbegin_step()/H5Fend_step(), and a write outside a step goes straight to
+ * the file without being streamed.
+ *
+ * CLOSE and FLUSH let an application that has never heard of steps stream
+ * unchanged. The connector opens a step when the file is created or opened
+ * for writing, so every write is captured. CLOSE commits it at H5Fclose();
+ * FLUSH also commits at each H5Fflush() on the file and opens the next one.
+ * A step with nothing in it is dropped rather than committed. CLOSE holds the
+ * whole file's writes until the close, so it suits a file written once per
+ * output step; FLUSH suits one long-lived file. In either mode the explicit
+ * step calls fail on a writer, so the two styles cannot be mixed. */
+#define H5VL_STREAM_STEP_BOUNDARY_EXPLICIT 0
+#define H5VL_STREAM_STEP_BOUNDARY_CLOSE    1
+#define H5VL_STREAM_STEP_BOUNDARY_FLUSH    2
 
 typedef struct H5VL_stream_config_t {
     unsigned    version;           /* H5VL_STREAM_CONFIG_VERSION; 0 means "no configuration" */
@@ -226,6 +244,9 @@ typedef struct H5VL_stream_config_t {
     int64_t     bulk_threshold;    /* VOL_STREAM_BULK_THRESHOLD: bytes, -1 = default (64 KiB) */
     int         overlay;           /* VOL_STREAM_OVERLAY: 1 builds the /stream timeline view, 0 or -1
                                     * (default) does not -- see "The /stream overlay" in the user guide */
+    int         step_boundary;     /* VOL_STREAM_STEP_BOUNDARY: one of H5VL_STREAM_STEP_BOUNDARY_*, or
+                                    * -1 (default, EXPLICIT); the variable takes "explicit", "close",
+                                    * "flush" or the number */
 } H5VL_stream_config_t;
 
 /* vol-stream connector info. Built by H5Pset_fapl_stream(); an application
@@ -1008,7 +1029,8 @@ H5VL_STREAM_API void H5VL_stream_config_init(H5VL_stream_config_t *config);
  * field when set. The same settings can also be given in an
  * HDF5_VOL_CONNECTOR string, after the under-connector part:
  * "vol-stream under_vol=0;under_info={};na=na+sm;stage_payload=0;
- * max_pending_bytes=...;spill_dir=...;concentration=...;bulk_threshold=...".
+ * max_pending_bytes=...;spill_dir=...;concentration=...;bulk_threshold=...;
+ * overlay=...;step_boundary=close".
  *
  * \param fapl_id File access property list
  * \param config  Settings, from H5VL_stream_config_init() and then edited;

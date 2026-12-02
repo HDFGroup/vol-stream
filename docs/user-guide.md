@@ -123,7 +123,33 @@ anyone subscribed — pushes the subscribed slices.
 > "my data vanished". See [§6.1](#61-flush-semantics) and
 > [§6.2](#62-close-semantics) for the exact contract and the reasoning.
 
-Writes made **outside** a step are pure pass-through — byte-for-byte identical
+**Steps without changing the application.** Set `step_boundary` to `close`
+(in `H5Pset_fapl_stream()`'s config, the `HDF5_VOL_CONNECTOR` string, or
+`VOL_STREAM_STEP_BOUNDARY=close`) and the connector places the steps itself: a
+step opens when the file is created or opened for writing and commits at
+`H5Fclose()`. With `flush`, every `H5Fflush()` on the file also commits the
+open step and starts the next. An application that has never heard of steps
+then streams as it is, with only the environment changed. Some details:
+
+- A step with nothing written in it is dropped, so a flush with nothing new,
+  or the close after the last flush, publishes nothing.
+- `H5Fflush()` on a dataset or group is not a boundary; only a flush of the
+  file is.
+- In either mode `H5Fbegin_step()`/`H5Fend_step()` fail on a writer, so the
+  two styles cannot be mixed in one file.
+- `close` holds everything written to the file in the staging buffer until
+  the close, so it suits a file per output step. For one long-lived file use
+  `flush`, or cap the buffer with `max_pending_bytes`.
+- A commit that fails at `H5Fclose()` fails the close and discards the step;
+  closing again then succeeds.
+- Parallel writers are supported: the ranks agree collectively whether the
+  step is empty, so a rank with nothing to write still takes part in the
+  commit.
+
+Verified by `test/t_step_boundary.c` and, over three MPI ranks,
+`test/t_step_boundary_par.c`.
+
+With the default, `explicit`, writes made **outside** a step are pure pass-through — byte-for-byte identical
 to native HDF5, with no capture, no staging, and nothing on the wire. That is
 the connector's regression net (asserted byte-identical in the test suite) and
 it is also the coarse-grained answer to "how do I stream only some of my
@@ -609,6 +635,15 @@ H5VLget_connector_name(fid, name, sizeof(name));   /* takes an OBJECT id, not a 
 printf("connector: %s\n", name);                   /* -> "vol-stream" */
 ```
 
+This puts the connector in the stack, but the writes still go to the file
+unstreamed until something opens a step. For an application you cannot
+change, let the connector place the steps
+([§1.3](#13-the-unit-that-makes-it-a-stream-the-step)):
+
+```bash
+export VOL_STREAM_STEP_BOUNDARY=close   # one step per H5Fclose(); or "flush"
+```
+
 Add the transport, and the connector gains its live channel:
 
 ```bash
@@ -813,7 +848,7 @@ H5Pset_fapl_stream(fapl, &cfg);    /* connector over native, with these settings
 ```
 
 The fields are `na`, `stage_payload`, `max_pending_bytes`, `spill_dir`,
-`concentration`, `bulk_threshold` and `overlay`, each the counterpart of the variable of
+`concentration`, `bulk_threshold`, `overlay` and `step_boundary`, each the counterpart of the variable of
 the same name below. **A variable that is set overrides the FAPL value**, so a
 job can be retuned without rebuilding. The same settings work in an
 `HDF5_VOL_CONNECTOR` string, after the under-connector part:
@@ -830,6 +865,7 @@ are environment only.
 | `VOL_STREAM_SPILL_DIR` | directory path | `/tmp` | Where `H5VL_STREAM_QUEUE_SPILL` writes node-local bytes |
 | `VOL_STREAM_CONCENTRATION` | integer > 1 | `1` (off) | Subfiling-style I/O-concentrator topology for parallel writers: N ranks funnel their writes through one |
 | `VOL_STREAM_OVERLAY` | `1` to enable | off | Build the `/stream` timeline view for native tools ([§1.5](#15-what-the-file-on-disk-actually-looks-like)) |
+| `VOL_STREAM_STEP_BOUNDARY` | `explicit`, `close`, `flush` | `explicit` | Where a writer's steps begin and end. `close` and `flush` stream an application that never calls the step API ([§1.3](#13-the-unit-that-makes-it-a-stream-the-step)) |
 | `VOL_STREAM_BULK_THRESHOLD` | byte count | `65536` | A push payload at least this large is registered and pulled by the subscriber (Mercury bulk) rather than copied inline into the RPC. `0` sends every non-empty payload by bulk. The default is provisional until measured on an RDMA fabric |
 | `VOL_STREAM_PUSH_STATS` | any non-`0` value | off | Report per-push timing from the transport, including how many pushes went by bulk |
 | `VOL_STREAM_DEBUG_REFILTER` | any value | off | Trace per-subscriber re-filtering |
@@ -1727,6 +1763,9 @@ VOL_STREAM_NA=ofi+tcp ./examples/heat_diffusion/heat_monitor 28 150
 
 > [!CAUTION]
 > **`H5Fflush()` does not commit an open step, and reports success anyway.**
+> The exception is `step_boundary = flush`, where a flush of the file is the
+> step boundary: it commits the open step and starts the next
+> ([§1.3](#13-the-unit-that-makes-it-a-stream-the-step)).
 
 The step is the unit of durability: until `H5Fend_step()` commits it, its
 writes are captured in the connector's staging buffer, not in the file. A
@@ -1770,7 +1809,10 @@ consumer".
 
 1. **A step left open is discarded.** Not committed, not rescued. It was never
    durable and there is no partial-step state worth preserving. A reader's
-   `H5F_STEP_READING` state is not an open step and is unaffected.
+   `H5F_STEP_READING` state is not an open step and is unaffected. With
+   `step_boundary` set to `close` or `flush` the close is the step boundary
+   instead: the open step commits here, or is dropped if nothing was written
+   in it ([§1.3](#13-the-unit-that-makes-it-a-stream-the-step)).
 2. The underlying file is closed via `H5VLfile_close()`.
 3. The connector's wrapper is released; the rendezvous group is torn down.
 

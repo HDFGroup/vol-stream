@@ -1,7 +1,8 @@
 foreach(t t_smoke t_step t_replay t_reader t_deferred t_vl_reject t_manifest_cache t_ref_path t_ref_roundtrip
            t_vl_roundtrip t_attr_convert t_payload_compress t_step_rewrite t_reregister t_memspace t_manypaths
            t_dset_resize t_retention t_config t_flush_refresh t_open_step_objects t_overlay
-           t_error_messages t_placeholder_extend t_group_attrs t_exit_midstep t_failed_replay t_links)
+           t_error_messages t_placeholder_extend t_group_attrs t_exit_midstep t_failed_replay t_links
+           t_step_boundary)
   add_executable(${t} ${t}.c)
   target_link_libraries(${t} PRIVATE vol_stream)
 endforeach()
@@ -23,6 +24,9 @@ add_test(NAME flush_refresh COMMAND t_flush_refresh)
 add_test(NAME open_step_objects COMMAND t_open_step_objects)
 # The /stream overlay: a timeline view for tools that read the file natively.
 add_test(NAME overlay COMMAND t_overlay)
+# Automatic step boundaries: an application that never calls the step API
+# streams, its steps committed at H5Fclose() or H5Fflush().
+add_test(NAME step_boundary COMMAND t_step_boundary)
 # A failed step-API call names its reason on the error stack.
 add_test(NAME error_messages COMMAND t_error_messages)
 add_test(NAME step COMMAND t_step)
@@ -348,6 +352,15 @@ if(MPI_C_FOUND AND VOL_STREAM_HDF5_IS_PARALLEL AND MPIEXEC_EXECUTABLE)
             --plugin-dir $<TARGET_FILE_DIR:vol_stream>
   )
   set_tests_properties(parallel PROPERTIES TIMEOUT 120)
+
+  # Automatic step boundaries with a parallel writer: the ranks must agree on
+  # whether a step is empty, or one skips a collective commit the others are
+  # in. That failure is a hang, so the timeout is tight.
+  add_executable(t_step_boundary_par t_step_boundary_par.c)
+  target_link_libraries(t_step_boundary_par PRIVATE vol_stream)
+  add_test(NAME step_boundary_par
+    COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 3 $<TARGET_FILE:t_step_boundary_par>)
+  set_tests_properties(step_boundary_par PROPERTIES TIMEOUT 60)
 
   # dev-plan.md's CI matrix asks for coprime rank shapes because that is where
   # M×N projection bugs surface, and 3->2 alone is a thin sample: with only
